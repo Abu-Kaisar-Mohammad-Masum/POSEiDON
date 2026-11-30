@@ -1,0 +1,119 @@
+# build_hdc_classes_from_keypoints.py
+import numpy as np
+from pathlib import Path
+
+from hdc_class_encoder import load_dictionary, bipolar_sign
+
+# ========= CONFIG =========
+DICT_JSON = Path(r"C:\Users\C00478780\Desktop\PoseClassification\HDC-Personal-DataSet\hdc_pose_dict_4096.json")
+
+SITTING_NPZ  = Path(r"C:\Users\C00478780\Desktop\PoseClassification\HDC-Personal-DataSet\sitting_keypoints_stride5.npz")
+STANDING_NPZ = Path(r"C:\Users\C00478780\Desktop\PoseClassification\HDC-Personal-DataSet\standing_keypoints_stride5.npz")
+
+OUT_MODEL = Path(r"C:\Users\C00478780\Desktop\PoseClassification\HDC-Personal-DataSet\hdc_sit_stand_model_4096.npz")
+
+VIS_THR = 0.5
+MISSING_WEIGHT = 0.30
+# ==========================
+
+rng = np.random.default_rng(999)
+
+def encode_pose_from_array(joint_array, dict_data,
+                           vis_thr=VIS_THR,
+                           missing_weight=MISSING_WEIGHT):
+    """
+    joint_array: np.ndarray shape (33,4): [x,y,z,visibility] per joint
+                 x,y are normalized coords in [0,1]
+    dict_data: from load_dictionary(...)
+    Returns: bipolar pose HV, shape (D,)
+    """
+    D = dict_data["D"]
+    GRID_X = dict_data["grid_x"]
+    GRID_Y = dict_data["grid_y"]
+    joint_names = dict_data["joint_names"]
+    joint_hv = dict_data["joint_hv"]
+    pos_x_hv = dict_data["pos_x_hv"]
+    pos_y_hv = dict_data["pos_y_hv"]
+
+    missing_pos_hv = np.where(rng.standard_normal(D) >= 0, 1, -1).astype(int)
+    acc = np.zeros(D, dtype=float)
+
+    for idx, name in enumerate(joint_names):
+        x_norm, y_norm, z, vis = joint_array[idx]
+
+        x_norm = float(x_norm)
+        y_norm = float(y_norm)
+        vis    = float(vis)
+
+        missing = (
+            vis < vis_thr or
+            np.isnan(x_norm) or np.isnan(y_norm) or
+            x_norm < 0.0 or x_norm > 1.0 or
+            y_norm < 0.0 or y_norm > 1.0
+        )
+
+        J = joint_hv[name]
+
+        if missing:
+            acc += missing_weight * (J * missing_pos_hv)
+            continue
+
+        x_norm = max(0.0, min(1.0, x_norm))
+        y_norm = max(0.0, min(1.0, y_norm))
+
+        ix = int(round(x_norm * (GRID_X - 1)))
+        iy = int(round(y_norm * (GRID_Y - 1)))
+        ix = max(0, min(GRID_X - 1, ix))
+        iy = max(0, min(GRID_Y - 1, iy))
+
+        X = pos_x_hv[ix]
+        Y = pos_y_hv[iy]
+        pos_hv = X * Y
+
+        acc += J * pos_hv
+
+    return bipolar_sign(acc)
+
+def build_class_hv_from_npz(npz_path, dict_data):
+    data = np.load(npz_path)
+    poses = data["poses"]  # (N,33,4)
+
+    print(f"\nBuilding class HV from: {npz_path}")
+    print(f"  frames: {poses.shape[0]}")
+
+    D = dict_data["D"]
+    acc = np.zeros(D, dtype=float)
+
+    for i, arr in enumerate(poses):
+        hv = encode_pose_from_array(arr, dict_data)
+        acc += hv
+        if (i + 1) % 50 == 0:
+            print(f"  encoded {i+1}/{poses.shape[0]} frames")
+
+    class_hv = bipolar_sign(acc)
+    return class_hv
+
+def main():
+    dict_data = load_dictionary(DICT_JSON)
+    D = dict_data["D"]
+    labels = ["sitting", "standing"]
+
+    sitting_hv  = build_class_hv_from_npz(SITTING_NPZ, dict_data)
+    standing_hv = build_class_hv_from_npz(STANDING_NPZ, dict_data)
+
+    class_HVs = np.stack([sitting_hv, standing_hv], axis=0)
+
+    OUT_MODEL.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        OUT_MODEL,
+        D=np.array([D]),
+        labels=np.array(labels),
+        class_HVs=class_HVs
+    )
+
+    print("\n✅ HDC sitting/standing model saved to:")
+    print(f"  {OUT_MODEL}")
+    print("Labels order:", labels)
+
+if __name__ == "__main__":
+    main()
